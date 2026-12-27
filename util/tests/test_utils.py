@@ -16,7 +16,9 @@
 
 import gzip
 import hashlib
+from datetime import datetime, timezone
 from io import BytesIO
+from unittest import skipIf
 from unittest.mock import MagicMock
 
 from django.test import TestCase, override_settings
@@ -24,8 +26,13 @@ from django.test import TestCase, override_settings
 from util import (
     Checksum, bunzip2, extract, get_checksum, get_md5, get_sha1, get_sha256,
     get_sha512, gunzip, has_setting_of_type, is_epoch_time, response_is_valid,
-    sanitize_filter_params, tz_aware_datetime,
+    sanitize_filter_params, tz_aware_datetime, unzstd,
 )
+
+try:
+    import zstandard
+except ImportError:
+    zstandard = None
 
 
 @override_settings(
@@ -138,6 +145,20 @@ class CompressionTests(TestCase):
         result = extract(compressed, 'gz')
         self.assertEqual(result, original)
 
+    @skipIf(zstandard is None, 'zstandard not installed')
+    def test_unzstd_without_content_size(self):
+        """Test unzstd with a frame that does not declare its content size."""
+        original = b'x' * 100000
+        compressed = zstandard.ZstdCompressor(write_content_size=False).compress(original)
+        self.assertEqual(unzstd(compressed), original)
+
+    @skipIf(zstandard is None, 'zstandard not installed')
+    def test_extract_zstd_multiple_frames(self):
+        """Test extract with zstd data made of multiple frames."""
+        first, second = b'a' * 50000, b'b' * 50000
+        compressed = zstandard.ZstdCompressor().compress(first) + zstandard.ZstdCompressor().compress(second)
+        self.assertEqual(extract(compressed, 'zst'), first + second)
+
     def test_extract_unknown_format(self):
         """Test extract with unknown format returns original."""
         data = b'unchanged data'
@@ -228,6 +249,27 @@ class DateTimeTests(TestCase):
         date_str = '2024-01-01T12:00:00'
         result = tz_aware_datetime(date_str)
         self.assertIsNotNone(result.tzinfo)
+
+    def test_tz_aware_datetime_epoch_is_utc(self):
+        """Test epoch timestamps are converted as UTC, not local time."""
+        expected = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        self.assertEqual(tz_aware_datetime(1704067200), expected)
+        self.assertEqual(tz_aware_datetime('1704067200'), expected)
+
+    def test_tz_aware_datetime_utc_suffix(self):
+        """Test a trailing textual UTC timezone is accepted."""
+        result = tz_aware_datetime('2026-08-26 12:34:56 UTC')
+        self.assertEqual(result, datetime(2026, 8, 26, 12, 34, 56, tzinfo=timezone.utc))
+
+    def test_tz_aware_datetime_keeps_offset(self):
+        """Test an explicit timezone offset is not overwritten with UTC."""
+        result = tz_aware_datetime('2026-08-26 12:34:56+05:00')
+        self.assertEqual(result, datetime(2026, 8, 26, 7, 34, 56, tzinfo=timezone.utc))
+
+    def test_tz_aware_datetime_invalid(self):
+        """Test an unparseable datetime raises ValueError."""
+        with self.assertRaises(ValueError):
+            tz_aware_datetime('not a date')
 
 
 @override_settings(

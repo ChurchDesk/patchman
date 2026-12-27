@@ -290,6 +290,36 @@ class KernelUpdateTests(TestCase):
         self.assertEqual(host.updates.count(), 0)
         self.assertFalse(host.reboot_required)
 
+    def test_reboot_required_without_repos(self):
+        """Reboot check does not depend on the kernel being in a repo."""
+        host = self._create_host(
+            '5.14.0-362.el9',
+            [self.kernel_362, self.kernel_503],
+        )
+        kernel_packages = host.packages.filter(name=self.kernel_name)
+
+        host.find_kernel_updates(kernel_packages, Package.objects.none())
+
+        host.refresh_from_db()
+        self.assertEqual(host.updates.count(), 0)
+        self.assertTrue(host.reboot_required)
+
+    def test_client_reported_reboot_kept(self):
+        """A reboot reported by the client is not cleared by the server check."""
+        host = self._create_host(
+            '5.14.0-503.el9',
+            [self.kernel_362, self.kernel_427, self.kernel_503],
+        )
+        host.reboot_required = True
+        host.save()
+        repo_packages = Package.objects.filter(mirror=self.mirror)
+        kernel_packages = host.packages.filter(name=self.kernel_name)
+
+        host.find_kernel_updates(kernel_packages, repo_packages)
+
+        host.refresh_from_db()
+        self.assertTrue(host.reboot_required)
+
     def test_latest_not_installed(self):
         """Scenario 3: latest kernel not installed.
 
@@ -543,6 +573,45 @@ class DebKernelUpdateTests(TestCase):
         self.assertEqual(update.oldpackage, self.img_51)
         self.assertEqual(update.newpackage, self.img_53)
 
+    def test_deb_reboot_required_newer_kernel_installed(self):
+        """DEB: newer kernel installed but not running. Reboot required."""
+        host = self._create_host(
+            '6.8.0-51-generic',
+            [self.img_49, self.img_51, self.img_53],
+        )
+        repo_packages = Package.objects.filter(mirror=self.mirror)
+        kernel_packages = host.packages.filter(
+            name__name__startswith='linux-image-'
+        )
+
+        host.find_kernel_updates(kernel_packages, repo_packages)
+
+        self.assertTrue(host.reboot_required)
+
+    def test_deb_meta_package_does_not_require_reboot(self):
+        """DEB: running the latest kernel with linux-image-generic installed.
+
+        The meta-package version (6.8.0.53.54) sorts above the kernel it
+        depends on (6.8.0-53.54) and must not flag a reboot.
+        """
+        meta_name = PackageName.objects.create(name='linux-image-generic')
+        meta = Package.objects.create(
+            name=meta_name, arch=self.pkg_arch, epoch='',
+            version='6.8.0.53.54', release='', packagetype='D'
+        )
+        host = self._create_host(
+            '6.8.0-53-generic',
+            [self.img_49, self.img_53, meta],
+        )
+        repo_packages = Package.objects.filter(mirror=self.mirror)
+        kernel_packages = host.packages.filter(
+            name__name__startswith='linux-image-'
+        )
+
+        host.find_kernel_updates(kernel_packages, repo_packages)
+
+        self.assertFalse(host.reboot_required)
+
     def test_deb_flavour_extraction(self):
         """Test get_deb_kernel_flavour helper."""
         host = self._create_host('6.8.0-51-generic', [self.img_51])
@@ -764,6 +833,21 @@ class ArchKernelUpdateTests(TestCase):
         )
 
         host.find_kernel_updates(kernel_packages, repo_packages)
+
+        host.refresh_from_db()
+        self.assertTrue(host.reboot_required)
+
+    def test_arch_reboot_required_without_repos(self):
+        """Arch: reboot check does not depend on the kernel being in a repo."""
+        host = self._create_host(
+            '6.12.8-arch1-1',
+            [self.linux_repo, self.linux_headers_repo],
+        )
+        kernel_packages = host.packages.filter(
+            Q(name=self.linux_name) | Q(name=self.linux_headers_name)
+        )
+
+        host.find_kernel_updates(kernel_packages, Package.objects.none())
 
         host.refresh_from_db()
         self.assertTrue(host.reboot_required)

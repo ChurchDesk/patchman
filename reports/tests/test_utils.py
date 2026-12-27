@@ -15,6 +15,7 @@
 # along with Patchman. If not, see <http://www.gnu.org/licenses/>
 
 import json
+from datetime import timedelta
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -256,6 +257,37 @@ class ProcessRepoTests(TestCase):
         self.assertEqual(repo2.id, repo.id)
         self.assertEqual(repo2.name, 'Zabbix Official Repository - x86_64 x86_64')
 
+    def test_process_repo_non_http_mirror_not_created(self):
+        """Unknown non-http(s) URLs should not create mirrors."""
+        repo, _ = process_repo(
+            r_type=Repository.RPM,
+            r_name='Local x86_64',
+            r_id='local',
+            r_priority=-99,
+            urls=['file:///srv/repo'],
+            arch='x86_64',
+        )
+        self.assertEqual(repo.name, 'Local x86_64')
+        self.assertFalse(Mirror.objects.exists())
+
+    def test_process_repo_existing_non_http_mirror_matches(self):
+        """An existing non-http(s) mirror should still identify its repo,
+        even if the repo was renamed or the client reports a new name.
+        """
+        arch = MachineArchitecture.objects.create(name='x86_64')
+        repo = Repository.objects.create(name='Site Local el9', arch=arch, repotype=Repository.RPM)
+        Mirror.objects.create(repo=repo, url='file:///srv/el9')
+        repo2, _ = process_repo(
+            r_type=Repository.RPM,
+            r_name='Local x86_64',
+            r_id='local',
+            r_priority=-99,
+            urls=['file:///srv/el9/'],
+            arch='x86_64',
+        )
+        self.assertEqual(repo2.id, repo.id)
+        self.assertEqual(Repository.objects.count(), 1)
+
 
 @override_settings(
     CELERY_TASK_ALWAYS_EAGER=True,
@@ -283,7 +315,7 @@ class ProcessUpdateTests(TestCase):
             domain=self.domain,
             lastreport=timezone.now(),
         )
-        # Create an old RPM package on the host (process_update uses RPM type)
+        # Create an old RPM package on the host
         self.pkg_name = PackageName.objects.create(name='openssl')
         self.old_pkg = Package.objects.create(
             name=self.pkg_name,
@@ -401,6 +433,79 @@ class ReportProcessTests(TestCase):
         self.assertTrue(report.processed)
         host = Host.objects.get(hostname='newhost.example.com')
         self.assertIsNotNone(host)
+        self.assertEqual(host.packages.count(), 1)
+
+    def _processed_report(self):
+        return Report.objects.create(
+            host='forcehost.example.com',
+            domain='example.com',
+            report_ip='192.168.1.12',
+            os='Ubuntu 22.04.3 LTS',
+            kernel='5.15.0-91-generic',
+            arch='x86_64',
+            protocol='2',
+            processed=True,
+            packages=json.dumps([
+                {'name': 'nginx', 'version': '1.18.0', 'release': '1', 'arch': 'amd64', 'type': 'deb'},
+            ]),
+        )
+
+    def test_report_process_skips_processed_report(self):
+        """Test Report.process() skips an already-processed report."""
+        self._processed_report().process(find_updates=False)
+        self.assertFalse(Host.objects.filter(hostname='forcehost.example.com').exists())
+
+    def test_report_process_force_reprocesses_processed_report(self):
+        """Test Report.process(force=True) reprocesses an already-processed report."""
+        self._processed_report().process(find_updates=False, force=True)
+        host = Host.objects.get(hostname='forcehost.example.com')
+        self.assertEqual(host.packages.count(), 1)
+
+    def _older_report(self, newer):
+        older = Report.objects.create(
+            host='forcehost.example.com', domain='example.com', report_ip='192.168.1.12',
+            os='Ubuntu 22.04.3 LTS', kernel='4.0.0-older', arch='x86_64', protocol='2',
+            packages=json.dumps([]),
+        )
+        Report.objects.filter(pk=older.pk).update(created=newer.created - timedelta(days=1))
+        older.refresh_from_db()
+        return older
+
+    def test_report_process_skips_report_older_than_last_processed(self):
+        """Test Report.process() does not apply a report older than the host's last report."""
+        newer = self._processed_report()
+        newer.process(find_updates=False, force=True)
+        older = self._older_report(newer)
+
+        older.process(find_updates=False)
+
+        older.refresh_from_db()
+        self.assertTrue(older.processed)
+        host = Host.objects.get(hostname='forcehost.example.com')
+        self.assertEqual(host.kernel, '5.15.0-91-generic')
+        self.assertEqual(host.packages.count(), 1)
+
+    def test_report_process_force_applies_older_report(self):
+        """Test Report.process(force=True) applies an explicitly chosen older report."""
+        newer = self._processed_report()
+        newer.process(find_updates=False, force=True)
+        older = self._older_report(newer)
+
+        older.process(find_updates=False, force=True)
+
+        host = Host.objects.get(hostname='forcehost.example.com')
+        self.assertEqual(host.kernel, '4.0.0-older')
+        self.assertEqual(host.packages.count(), 0)
+
+    def test_report_process_force_reprocesses_latest_report(self):
+        """Test Report.process(force=True) still reprocesses the host's latest report."""
+        report = self._processed_report()
+        report.process(find_updates=False, force=True)
+        host = Host.objects.get(hostname='forcehost.example.com')
+        host.packages.clear()
+
+        report.process(find_updates=False, force=True)
+
         self.assertEqual(host.packages.count(), 1)
 
     def test_report_process_protocol2_with_packages(self):
@@ -683,6 +788,20 @@ class GetOSTests(TestCase):
         osvariant = get_os('Debian 12.0', self.arch)
         self.assertEqual(osvariant.name, 'Debian 12.0')
         self.assertEqual(osvariant.osrelease.name, 'Debian 12')
+
+    def test_debian_major_without_minor(self):
+        """Test Debian version without a minor part"""
+        from reports.utils import get_os
+        osvariant = get_os('Debian 13', self.arch)
+        self.assertEqual(osvariant.osrelease.name, 'Debian 13')
+
+    def test_debian_testing_codename(self):
+        """Test Debian testing/sid reports a codename instead of a version"""
+        from reports.utils import get_os
+        osvariant = get_os('Debian trixie-sid', self.arch)
+        self.assertEqual(osvariant.name, 'Debian trixie-sid')
+        self.assertEqual(osvariant.osrelease.name, 'Debian trixie-sid')
+        self.assertIsNone(osvariant.osrelease.cpe_name)
 
     def test_rocky_with_cpe(self):
         """Test Rocky Linux with CPE in brackets"""
